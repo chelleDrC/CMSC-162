@@ -1,0 +1,20 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+venv/
+.venv/
+
+# Build output
+build/
+dist/
+
+# Generated results
+cutouts/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
