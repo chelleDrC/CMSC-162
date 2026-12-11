@@ -21,6 +21,7 @@ local sellers who photograph their produce and products for online listings.
 - **Complete foreground:** a mask clean-up step closes gaps, keeps detached parts of the
   object, and fills small holes so the object is not cut.
 - **Cast-shadow removal:** shadows on the table are detected by color and removed from the mask.
+- **Repeatable results:** the same photo and settings always give the same cut-out.
 - **Manual correction:** if an automatic result is wrong, drag a box around the object
   on the *Original* preview and that image is segmented again.
 
@@ -57,7 +58,8 @@ Options:
 - *Edge softness* sets how much the cut-out edge is blurred.
 - *Remove cast shadows* turns the shadow-removal step on or off.
 
-A sample image is in `samples/`.
+Sample photos are in `samples/`. Their authors and licenses are listed in
+[samples/CREDITS.md](samples/CREDITS.md).
 
 ## How it works
 
@@ -81,9 +83,10 @@ cleancut/compositing.py    step 5: transparent / color / image fill
 cleancut/files.py          folder listing, image reading and saving
 cleancut/ui.py             tkinter window
 docs/                      final project report
-samples/                   sample input image
+samples/                   sample input photos and their credits
 ```
 
 ## License
 
-Released under the MIT License. See [LICENSE](LICENSE).
+The source code is released under the MIT License. See [LICENSE](LICENSE).
+The sample photos keep their own licenses. See [samples/CREDITS.md](samples/CREDITS.md).

@@ -1,14 +1,15 @@
 """
 Foreground segmentation: separates the main object of a photo from its background.
 
-The pipeline for one image has three steps:
+The pipeline for one image has four steps:
 
     1. find_object_box  - locate the object with Canny edge detection.
     2. grabcut_mask     - segment the object with GrabCut, started from that box.
-    3. clean_mask       - repair the mask so the object stays complete
+    3. remove_shadows   - take cast shadows out of the mask.
+    4. clean_mask       - repair the mask so the object stays complete
                           (closes gaps, keeps detached parts, fills small holes).
 
-remove_background() runs all three steps and returns a soft alpha mask
+remove_background() runs all four steps and returns a soft alpha mask
 (0 = background, 255 = foreground) with the same size as the input image.
 """
 
@@ -52,26 +53,39 @@ def find_object_box(image, margin=0.03):
     return int(x0), int(y0), int(x1 - x0), int(y1 - y0)
 
 
-def grabcut_mask(image, box, iterations=5):
-    """Run GrabCut inside the box and return a binary mask (0 or 255)."""
-    mask = np.zeros(image.shape[:2], np.uint8)
-    bg_model = np.zeros((1, 65), np.float64)
-    fg_model = np.zeros((1, 65), np.float64)
-    cv2.grabCut(image, mask, box, bg_model, fg_model, iterations, cv2.GC_INIT_WITH_RECT)
-    is_foreground = (mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD)
+def run_grabcut(image, labels, box, iterations, mode):
+    """
+    Run OpenCV's GrabCut and return a binary mask (0 or 255).
+
+    GrabCut initialises its color models with random numbers. The seed is fixed
+    so that the same photo always gives the same result.
+    """
+    cv2.setRNGSeed(0)
+    bg_model, fg_model = np.zeros((1, 65)), np.zeros((1, 65))
+    cv2.grabCut(image, labels, box, bg_model, fg_model, iterations, mode)
+    is_foreground = (labels == cv2.GC_FGD) | (labels == cv2.GC_PR_FGD)
     return np.where(is_foreground, 255, 0).astype(np.uint8)
 
 
-def remove_shadows(image, mask, box, tolerance=10, iterations=3):
+def grabcut_mask(image, box, iterations=5):
+    """Segment the object inside the box; everything outside the box is background."""
+    labels = np.zeros(image.shape[:2], np.uint8)
+    return run_grabcut(image, labels, box, iterations, cv2.GC_INIT_WITH_RECT)
+
+
+def remove_shadows(image, mask, box, tolerance=10, darkest=0.4, iterations=3):
     """
     Remove cast shadows that GrabCut labelled as foreground.
 
     A shadow is darker than the background but keeps the background's color
     (chromaticity). The background color is taken as the median Lab color of
-    the pixels outside the box. Foreground pixels that are darker and whose
-    a*/b* color is within `tolerance` of the background are marked as
-    "probable background", and GrabCut is run again so its color models
-    decide the final boundary.
+    the pixels outside the box. A foreground pixel is shadow-like when its
+    a*/b* color is within `tolerance` of the background and it is darker, but
+    not below `darkest` times the background lightness. Darker pixels than that
+    belong to a dark object (for example eggplant skin), not to a shadow.
+
+    Shadow-like pixels are marked as "probable background" and GrabCut is run
+    again, so its color models decide the final boundary.
     """
     lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.int16)
     x, y, w, h = box
@@ -79,18 +93,15 @@ def remove_shadows(image, mask, box, tolerance=10, iterations=3):
     outside[y:y + h, x:x + w] = False
     bg_l, bg_a, bg_b = np.median(lab[outside], axis=0)
 
-    same_color = (np.abs(lab[..., 1] - bg_a) < tolerance) & (np.abs(lab[..., 2] - bg_b) < tolerance)
-    shadow = (mask > 0) & same_color & (lab[..., 0] < bg_l)
+    light, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    same_color = (np.abs(a - bg_a) < tolerance) & (np.abs(b - bg_b) < tolerance)
+    shadow = (mask > 0) & same_color & (light < bg_l) & (light > darkest * bg_l)
     if shadow.sum() < 0.01 * mask.size:      # no significant shadow found
         return mask
 
     labels = np.where(mask > 0, cv2.GC_PR_FGD, cv2.GC_BGD).astype(np.uint8)
     labels[shadow] = cv2.GC_PR_BGD
-    bg_model = np.zeros((1, 65), np.float64)
-    fg_model = np.zeros((1, 65), np.float64)
-    cv2.grabCut(image, labels, None, bg_model, fg_model, iterations, cv2.GC_INIT_WITH_MASK)
-    is_foreground = (labels == cv2.GC_FGD) | (labels == cv2.GC_PR_FGD)
-    return np.where(is_foreground, 255, 0).astype(np.uint8)
+    return run_grabcut(image, labels, None, iterations, cv2.GC_INIT_WITH_MASK)
 
 
 def clean_mask(mask, min_part=0.05, max_hole=0.005):
