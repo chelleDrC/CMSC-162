@@ -15,15 +15,18 @@ local sellers who photograph their produce and products for online listings.
 
 ## Features
 
-- **Batch processing:** all images in the input folder are processed and saved to an output folder.
+- **Folder of photos:** open a whole folder, cut out each photo, and save the ones you keep to an output folder in one step.
 - **Three background fill options:** transparent (PNG), solid color, or another image.
 - **Automatic object detection:** Canny edge detection finds the object, and GrabCut segments it.
 - **Complete foreground:** a mask clean-up step closes gaps, keeps detached parts of the
   object, and fills small holes so the object is not cut.
 - **Cast-shadow removal:** shadows on the table are detected by color and removed from the mask.
 - **Repeatable results:** the same photo and settings always give the same cut-out.
-- **Manual correction:** if an automatic result is wrong, drag a box around the object
-  on the *Original* preview and that image is segmented again.
+- **You choose the object box:** each photo starts without a box. Draw a box around the object
+  on the *Original* preview, or click **Auto-detect box** to let CleanCut find it. **Undo**
+  (or Ctrl+Z) goes back one change.
+- **Review before saving:** processed photos appear in a *Results* list with a thumbnail of the
+  cut-out and a tick box. Untick the photos you do not want, and only the ticked ones are saved.
 
 ## Requirements
 
@@ -42,21 +45,24 @@ python main.py
 
 ## How to use
 
-1. **Choose Input Folder:** select a folder of images (`.jpg`, `.png`, `.bmp`, `.tif`, `.webp`).
-   By default, results go to a `cutouts` subfolder, or you can use **Choose Output Folder**.
-2. **New Background:** pick *Transparent*, *Solid color* (with **Pick Color**), or *Image*
-   (with **Pick Background Image**). Changing the fill updates the preview immediately.
-3. **Preview Selected:** processes the highlighted image and shows the result.
-   If part of the object is missing or extra background remains, drag a box around the
-   object on the *Original* preview. **Reset Box to Auto** returns to automatic detection.
-4. **Process All and Save:** processes every image and saves `<name>_cutout.png` files.
-   The status line reports the total time and the average time per image.
+1. **Choose photos:** click *Choose Photo Folder* and select a folder of images
+   (`.jpg`, `.png`, `.bmp`, `.tif`, `.webp`).
+2. **Background:** pick *Transparent*, *Solid color* (click the color swatch to change the color),
+   or *Image* (click *Browse...*). Changing the fill updates the previews immediately.
+3. **Adjustments:** *GrabCut* sets how many refinement passes run (more passes are slower but
+   cleaner), *Edge softness* sets how much the cut-out edge is blurred, and *Remove cast shadows*
+   turns the shadow-removal step on or off. Hover over the (i) marks for a short explanation of each.
+4. **Remove backgrounds:** click a photo in the *Photos* list. It shows on the left with no box.
+   Draw a box around the object (the box is neon red), or click *Auto-detect box*, and the photo
+   is cut out right away. *Undo* (Ctrl+Z) steps back.
+5. **Review and save:** every processed photo appears in the *Results* list with a thumbnail,
+   a status (*Ready*, *Outdated*, *Discarded*, *Saved*) and a tick box. Untick the photos you do
+   not want, optionally choose an output folder (the default is a `cutouts` subfolder), and click
+   *Save N selected* to write `<name>_cutout.png` files. The count above the list shows how many
+   photos are selected.
 
-Options:
-
-- *GrabCut iterations* sets how many refinement rounds run (more rounds are slower but more accurate).
-- *Edge softness* sets how much the cut-out edge is blurred.
-- *Remove cast shadows* turns the shadow-removal step on or off.
+Changing an adjustment marks the results as *Outdated*. The selected photo is redone
+automatically, and any other photo is redone when you click it.
 
 Sample photos are in `samples/`. Their authors and licenses are listed in
 [samples/CREDITS.md](samples/CREDITS.md).
@@ -82,6 +88,7 @@ cleancut/segmentation.py   steps 1-4: object box, GrabCut, shadow removal, mask 
 cleancut/compositing.py    step 5: transparent / color / image fill
 cleancut/files.py          folder listing, image reading and saving
 cleancut/ui.py             tkinter window
+cleancut/session.py        interface state without tkinter: drawn boxes with undo, results, ticked photos
 docs/                      final project report
 samples/                   sample input photos and their credits
 ```
