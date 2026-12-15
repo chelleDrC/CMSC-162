@@ -13,6 +13,8 @@ Every photo starts without an object box. The user draws one on the Original
 preview, or clicks "Auto-detect box"; the photo is cut out as soon as it has a box.
 "Save" writes only the photos that are still ticked in the Results list.
 Masks are cached per image, so changing only the background fill redraws instantly.
+The cut options (GrabCut, edge softness, cast shadows) and the background belong to each
+photo: the controls show those of the selected photo, and changing them affects only that photo.
 """
 
 import time
@@ -27,10 +29,10 @@ from PIL import Image, ImageTk
 from .compositing import apply_fill
 from .files import list_images, read_image, save_png
 from .segmentation import remove_background
-from .session import AUTO, BoxHistory, ResultStore, fit_text
+from .session import AUTO, BoxHistory, OptionsStore, ResultStore, fit_text
 
 BG, PANEL, ACCENT, MUTED = "#f4f5f7", "#ffffff", "#4f46e5", "#6b7280"
-BOX_COLOR, BOX_OUTLINE = "#FF073A", "#ffffff"        # neon red box with a white edge, visible on any photo
+BOX_COLOR, BOX_OUTLINE = "#FF073A", "#ffffff"        # neon red box with a white edge
 CARD, CARD_SELECTED = "#ffffff", "#e0e7ff"
 FONT, FONT_BOLD, FONT_SMALL = ("Segoe UI", 10), ("Segoe UI Semibold", 10), ("Segoe UI", 9)
 THUMB = (80, 60)            # thumbnail size in the Results list (width, height)
@@ -38,7 +40,9 @@ SIDEBAR_WIDTH, LISTS_WIDTH = 300, 260
 WRAP = SIDEBAR_WIDTH - 32 - 24     # text width inside the sidebar
 
 BOX_PROMPT = "Draw a box around the object on the photo at the left,\nor click 'Auto-detect box'."
-ROW_MARK = {"pending": "○", "ready": "✓", "saved": "✓", "stale": "↻", "failed": "✗"}
+DEFAULT_FILL = ("transparent", (255, 255, 255), None)     # background mode, color (RGB), image file
+
+ROW_MARK = {"pending": "○", "ready": "✓", "saved": "✓", "failed": "✗"}
 
 TIP_GRABCUT = ("GrabCut is the method that separates the object from the background by color. "
                "Each pass re-checks its guess and sharpens the edge.\n\n"
@@ -47,6 +51,10 @@ TIP_GRABCUT = ("GrabCut is the method that separates the object from the backgro
 TIP_SOFTNESS = ("How much the edge of the cut-out is blurred.\n"
                 "Low: crisp edge, can look jagged.\n"
                 "High: soft edge that blends into the new background.")
+TIP_APPLY = ("Current settings will be applied to all photos, and the box will be selected automatically. "
+             "You can also draw boxes yourself later.")
+TIP_UNDO_APPLY = ("Puts the photos back to how they were before Apply to All Photos. "
+                  "Photos you changed afterward are left as they are.")
 TIP_SHADOWS = ("Takes out the shadow an object casts on the table, so it is not kept as part of the object.\n"
                "Turn it off if it cuts into a dark object.")
 
@@ -100,10 +108,16 @@ class CleanCutApp:
         self.paths = []          # image files in the input folder
         self.index = {}          # path -> position in self.paths
         self.history = BoxHistory()    # object box of each photo (not set / automatic / drawn), with undo
-        self.store = ResultStore()     # masks, ticked photos, outdated results
+        self.store = ResultStore()     # masks and ticked photos
+        self.options = OptionsStore()  # cut options of each photo
+        self.made_with = {}      # path -> options its current mask was made with
+        self._loading_options = False   # True while the program (not the user) sets the controls
         self.current = None      # path of the selected image
         self.image = None        # selected image (BGR)
-        self.background = None   # picture for the "image" fill mode (BGR)
+        self._apply_undo = None  # state before the last "Apply to All Photos", or None
+        self.fills = {}          # path -> background (mode, color, image file) of each photo
+        self.bg_images = {}      # background image file -> picture (BGR)
+        self.bg_path = None      # background image file shown in the controls
         self.fill_color = (255, 255, 255)
         self.output_dir = None
         self.output_chosen = False   # True once the user picks an output folder
@@ -194,6 +208,7 @@ class CleanCutApp:
 
         # 2. background
         self._section(side, "2. Background")
+        self._hint(side, "This applies to the selected photo only.", pady=(0, 4))
         ttk.Radiobutton(side, text="Transparent (PNG)", value="transparent", variable=self.fill_mode).pack(anchor="w")
         row = tk.Frame(side, bg=PANEL)
         row.pack(fill="x", pady=2)
@@ -211,6 +226,7 @@ class CleanCutApp:
 
         # 3. cut options
         self._section(side, "3. Adjustments")
+        self._hint(side, "These apply to the selected photo only.", pady=(0, 4))
         row = tk.Frame(side, bg=PANEL)
         row.pack(fill="x")
         ttk.Label(row, text="GrabCut").pack(side="left")
@@ -225,6 +241,18 @@ class CleanCutApp:
         row.pack(fill="x", pady=4)
         ttk.Checkbutton(row, text="Remove cast shadows", variable=self.shadows).pack(side="left")
         self._info(row, TIP_SHADOWS).pack(side="left", padx=4)
+        self._shadow_row = row
+        # shown once a folder is chosen (see choose_input)
+        self.apply_box = tk.Frame(side, bg=PANEL)
+        line = tk.Frame(self.apply_box, bg=PANEL)
+        line.pack(fill="x", pady=(2, 0))
+        self.apply_btn = ttk.Button(line, text="Apply to All Photos", command=self.apply_to_all)
+        self.apply_btn.pack(side="left")
+        self._info(line, TIP_APPLY).pack(side="left", padx=4)
+        self.undo_apply_btn = ttk.Button(self.apply_box, text="Undo Apply to All", state="disabled",
+                                         command=self.undo_apply_all)
+        self.undo_apply_btn.pack(anchor="w", pady=(4, 0))
+        Tooltip(self.undo_apply_btn, TIP_UNDO_APPLY)
 
         # 4. remove backgrounds (one photo at a time)
         self._section(side, "4. Remove backgrounds")
@@ -350,6 +378,10 @@ class CleanCutApp:
         self.history.clear()
         self.store.reset(self.paths)
         self.thumb_src.clear()
+        self.options.clear()
+        self.made_with.clear()
+        self.fills.clear()
+        self._apply_undo = None
         self.current = self.image = None
         self.original_view.delete("all")
         self.result_view.delete("all")
@@ -368,6 +400,11 @@ class CleanCutApp:
         self.status.set(f"{len(self.paths)} photo(s) found. Click a photo to begin.")
         self.update_box_controls()
         self.update_save_button()
+        if self.paths:
+            self.apply_box.pack(fill="x", after=self._shadow_row)
+        else:
+            self.apply_box.pack_forget()
+        self.update_apply_buttons()
         if self.paths:
             self.select(self.paths[0])
 
@@ -390,35 +427,182 @@ class CleanCutApp:
         path = filedialog.askopenfilename(title="Background image",
                                           filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp")])
         if path:
-            self.background = read_image(path)
+            picture = read_image(path)
+            if picture is None:
+                self.status.set(f"{Path(path).name} could not be opened.")
+                return
+            self.bg_images[path] = picture
+            self.bg_path = path
             self.bg_label.config(text=fit_text(Path(path).name, 38))
             self.fill_mode.set("image")
             self.fill_changed()
 
     def fill_changed(self):
-        """The background fill changed: redraw the previews and thumbnails (several calls count as one)."""
+        """The background of the selected photo changed: redraw it (several calls count as one)."""
+        if self._loading_options or self.current is None:
+            return
+        self.mark_touched(self.current)
+        self.fills[self.current] = (self.fill_mode.get(), self.fill_color, self.bg_path)
+        self.store.saved.discard(self.current)      # a file saved earlier used the old background
         if self._fill_job is None:
             self._fill_job = self.root.after(5, self._refresh_fill)
 
     def _refresh_fill(self):
         self._fill_job = None
-        self.store.saved.clear()          # files saved earlier used the old fill
-        self.refresh_all()
+        if self.current is not None:
+            self.refresh_item(self.current)
         self.show_result()
 
+    def load_fill(self, path):
+        """Show the background of this photo in the controls without treating it as a change."""
+        mode, color, bg_path = self.fills.get(path, DEFAULT_FILL)
+        self._loading_options = True
+        self.fill_mode.set(mode)
+        self.fill_color = color
+        self.swatch.config(bg="#%02x%02x%02x" % tuple(color))
+        self.bg_path = bg_path
+        self.bg_label.config(text=fit_text(Path(bg_path).name, 38) if bg_path else "No image chosen")
+        self._loading_options = False
+
+    # ------------------------------------------------------------ apply to all
+
+    def update_apply_buttons(self):
+        idle = not self.busy
+        undoable = self._apply_undo is not None and any(p not in self._apply_undo["touched"] for p in self.paths)
+        self.apply_btn.config(state="normal" if idle and self.current is not None else "disabled")
+        self.undo_apply_btn.config(state="normal" if idle and undoable else "disabled")
+
+    def mark_touched(self, path):
+        """A photo was changed by hand after Apply to All Photos, so Undo must leave it alone."""
+        if self._apply_undo is not None and path is not None and path not in self._apply_undo["touched"]:
+            self._apply_undo["touched"].add(path)
+            self.update_apply_buttons()
+
+    def apply_to_all(self):
+        """Use the current settings on every photo, give photos without a box an automatic one, and cut them all out."""
+        if self.busy or self.current is None:
+            return
+        if self._options_job is not None:           # the selected photo is covered below
+            self.root.after_cancel(self._options_job)
+            self._options_job = None
+        new_options = (int(self.iterations.get()), round(float(self.feather.get()), 1), bool(self.shadows.get()))
+        new_fill = (self.fill_mode.get(), self.fill_color, self.bg_path)
+        self._apply_undo = {"touched": set(), "auto_set": [], "options": self.options.snapshot(),
+                            "fills": dict(self.fills), "made_with": dict(self.made_with),
+                            "masks": dict(self.store.masks), "thumb_src": dict(self.thumb_src),
+                            "saved": set(self.store.saved), "failed": set(self.store.failed)}
+        redo = []
+        for path in self.paths:
+            if self.fills.get(path, DEFAULT_FILL) != new_fill:
+                self.store.saved.discard(path)        # a file saved earlier used the old background
+            self.options.set(path, *new_options)
+            self.fills[path] = new_fill
+            if self.history.mode(path) == "unset" and self.history.set(path, AUTO):
+                self._apply_undo["auto_set"].append(path)
+            if path not in self.store.masks or self.made_with.get(path) != new_options:
+                redo.append(path)
+        self.kept_boxes = sum(1 for p in self.paths if self.history.has_custom(p))
+        self.set_busy(True)
+        self.update_box_controls()
+        self.show_original()
+        self.progress.config(maximum=max(1, len(redo)), value=0)
+        self.root.after(10, self.apply_next, redo, 0, time.perf_counter())
+
+    def apply_next(self, redo, index, start):
+        if index == len(redo):
+            self.set_busy(False)
+            self.refresh_all()
+            self.show_result()
+            message = f"Applied to {len(self.paths)} photo(s)."
+            if redo:
+                message += f" {len(redo)} cut out ({time.perf_counter() - start:.1f} s)."
+            if self.kept_boxes:
+                message += f" {self.kept_boxes} kept the box you drew."
+            self.status.set(message)
+            self.finish_progress()
+            return
+        path = redo[index]
+        self.status.set(f"Cutting out {index + 1}/{len(redo)}...")
+        image = self.image if path == self.current else read_image(path)
+        if image is None or not self.compute(path, image):
+            self.store.fail(path)
+        self.refresh_item(path)
+        self.progress.config(value=index + 1)
+        self.root.after(10, self.apply_next, redo, index + 1, start)
+
+    def undo_apply_all(self):
+        """Put the photos back to how they were before Apply to All Photos, except those changed since."""
+        saved, self._apply_undo = self._apply_undo, None
+        if saved is None or self.busy:
+            return
+        restored = 0
+        for path in self.paths:
+            if path in saved["touched"]:
+                continue
+            restored += 1
+            if path in saved["options"]:
+                self.options.set(path, *saved["options"][path])
+            else:
+                self.options.forget(path)
+            for live, old in ((self.fills, saved["fills"]), (self.made_with, saved["made_with"]),
+                              (self.store.masks, saved["masks"]), (self.thumb_src, saved["thumb_src"])):
+                if path in old:
+                    live[path] = old[path]
+                else:
+                    live.pop(path, None)
+            for live, old in ((self.store.saved, saved["saved"]), (self.store.failed, saved["failed"])):
+                live.add(path) if path in old else live.discard(path)
+            if path in saved["auto_set"]:
+                self.history.undo(path)                # back to "box not set"
+        if self.current is not None and self.current not in saved["touched"]:
+            self.load_options(self.current)
+            self.load_fill(self.current)
+        self.update_box_controls()
+        self.show_original()
+        self.refresh_all()
+        self.show_result()
+        self.update_apply_buttons()
+        left = len(saved["touched"])
+        self.status.set(f"Undid Apply to All Photos for {restored} photo(s)."
+                        + (f" {left} you changed afterward were left as they are." if left else ""))
+
     def options_changed(self):
-        """A cut option changed: every result is out of date, and the selected photo is redone shortly."""
-        self.store.mark_all_stale()
+        """A cut option changed: it belongs to the selected photo, which is redone shortly."""
+        if self._loading_options or self.current is None:
+            return
+        self.mark_touched(self.current)
+        self.options.set(self.current, self.iterations.get(), self.feather.get(), self.shadows.get())
         if self._options_job is not None:
             self.root.after_cancel(self._options_job)
         self._options_job = self.root.after(600, self._refresh_options)     # wait until the slider stops moving
 
     def _refresh_options(self):
         self._options_job = None
-        self.refresh_all()
-        if (self.current is not None and not self.busy and self.history.is_set(self.current)
-                and not self.store.is_ready(self.current)):
-            self.ensure_result(self.current)
+        self.apply_options(self.current)
+
+    def apply_options(self, path):
+        """Cut this photo out again if its options differ from the ones its result was made with."""
+        if (path is None or self.busy or not self.history.is_set(path) or path not in self.store.masks
+                or self.options.get(path) == self.made_with.get(path)):
+            return
+        self.store.drop(path)
+        self.refresh_item(path)
+        if path == self.current:
+            self.ensure_result(path)
+            return
+        image = read_image(path)
+        if image is not None:
+            self.compute(path, image)
+        self.refresh_item(path)
+
+    def load_options(self, path):
+        """Show the options of this photo in the controls without treating it as a change."""
+        passes, softness, shadows = self.options.get(path)
+        self._loading_options = True
+        self.iterations.set(passes)
+        self.feather.set(softness)
+        self.shadows.set(shadows)
+        self._loading_options = False
 
     # --------------------------------------------- Photos list and Results list
 
@@ -473,14 +657,12 @@ class CleanCutApp:
         thumb.pack(side="left")
         text = tk.Frame(card, bg=CARD)
         text.pack(side="left", fill="x", expand=True, padx=(6, 0))
-        name = tk.Label(text, text=fit_text(path.name, 15), anchor="w", bg=CARD, font=FONT)
-        name.pack(fill="x")
-        status = tk.Label(text, text="", anchor="w", fg=MUTED, bg=CARD, font=FONT_SMALL)
+        status = tk.Label(text, text="", anchor="w", bg=CARD, font=FONT)
         status.pack(fill="x")
-        for widget in (card, thumb, text, name, status):
+        for widget in (card, thumb, text, status):
             widget.bind("<Button-1>", lambda _e, p=path: self.on_card_click(p))
         return {"frame": card, "check": check, "keep": keep, "thumb": thumb, "text": text,
-                "name": name, "status": status, "photo": self.blank}
+                "status": status, "photo": self.blank}
 
     def on_card_click(self, path):
         """Clicking a card selects the photo and gives the Results list the keyboard (arrow keys, space)."""
@@ -488,14 +670,14 @@ class CleanCutApp:
         self.select(path)
 
     def thumb_image(self, path):
-        """Thumbnail of a processed photo: its cut-out with the current fill (faded when outdated or discarded)."""
+        """Thumbnail of a processed photo: its cut-out with the current fill (faded when discarded)."""
         small = self.thumb_src.get(path)
         if small is None or path not in self.store.masks:
             return self.blank
         h, w = small.shape[:2]
         mask = cv2.resize(self.store.masks[path], (w, h), interpolation=cv2.INTER_AREA)
-        shown = self.composite(small, mask, square=6)
-        if self.store.state(path) == "stale" or not self.store.keep.get(path, True):
+        shown = self.composite(path, small, mask, square=6)
+        if not self.store.keep.get(path, True):
             shown = cv2.addWeighted(shown, 0.5, np.full_like(shown, 255), 0.5, 0)      # faded
         tile = np.full((THUMB[1], THUMB[0], 3), 245, np.uint8)
         top, left = (THUMB[1] - h) // 2, (THUMB[0] - w) // 2
@@ -505,7 +687,7 @@ class CleanCutApp:
     def status_text(self, path):
         if not self.store.keep.get(path, True):
             return "Discarded"
-        return {"ready": "Ready", "stale": "Outdated", "saved": "Saved ✓"}.get(self.store.state(path), "")
+        return {"ready": "Ready", "saved": "Saved ✓"}.get(self.store.state(path), "")
 
     def refresh_card(self, path):
         card = self.cards.get(path)
@@ -538,7 +720,7 @@ class CleanCutApp:
         if card is None:
             return
         color = CARD_SELECTED if path == self.current else CARD
-        for key in ("frame", "check", "thumb", "text", "name", "status"):
+        for key in ("frame", "check", "thumb", "text", "status"):
             card[key].config(bg=color)
         card["check"].config(activebackground=color)
 
@@ -578,7 +760,7 @@ class CleanCutApp:
             self.gallery_canvas.yview_moveto((bottom - view_height) / total)
 
     def update_save_button(self):
-        ready, _outdated = self.store.to_save(self.paths)
+        ready = self.store.to_save(self.paths)
         shown = self.results()
         kept = sum(1 for p in shown if self.store.keep.get(p))
         self.count_label.config(text=f"{kept} of {len(shown)} selected" if shown else "")
@@ -593,7 +775,14 @@ class CleanCutApp:
         if image is None:
             self.status.set(f"{path.name} could not be opened.")
             return
+        if self._options_job is not None:        # a pending option change belongs to the photo we are leaving
+            self.root.after_cancel(self._options_job)
+            self._options_job = None
+            self.apply_options(self.current)
         previous, self.current, self.image = self.current, path, image
+        self.load_options(path)
+        self.load_fill(path)
+        self.update_apply_buttons()
         for p in (previous, path):
             if p is not None:
                 self.paint_card(p)
@@ -607,7 +796,7 @@ class CleanCutApp:
         self.ensure_result(path)
 
     def ensure_result(self, path):
-        """Cut out one photo if it has a box but no up-to-date result, showing 'Processing...' meanwhile."""
+        """Cut out one photo if it has a box but no result, showing 'Processing...' meanwhile."""
         if self.store.is_ready(path):
             self.show_result()
             return
@@ -627,15 +816,15 @@ class CleanCutApp:
     def compute(self, path, image):
         """Run the background removal for one photo and store its mask. Returns False on failure."""
         try:
+            passes, softness, shadows = self.options.get(path)
             mask = remove_background(image, box=self.history.get(path),      # None means: find the box automatically
-                                     iterations=int(self.iterations.get()),
-                                     feather=float(self.feather.get()),
-                                     shadows=bool(self.shadows.get()))
+                                     iterations=passes, feather=softness, shadows=shadows)
         except Exception as error:      # one unusual photo must not stop the whole batch
             self.store.fail(path)
             self.status.set(f"{path.name} could not be processed ({error}).")
             return False
         self.store.put(path, mask)
+        self.made_with[path] = self.options.get(path)
         h, w = image.shape[:2]
         scale = min(THUMB[0] / w, THUMB[1] / h)
         self.thumb_src[path] = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))),
@@ -674,6 +863,7 @@ class CleanCutApp:
 
     def box_changed(self):
         """The box of the selected photo changed: forget its result and cut it out again (if it has a box)."""
+        self.mark_touched(self.current)
         self.store.drop(self.current)
         self.refresh_item(self.current)
         self.show_original()
@@ -712,6 +902,7 @@ class CleanCutApp:
         self.busy = busy
         self.update_box_controls()
         self.update_save_button()
+        self.update_apply_buttons()
 
     def reset_progress(self):
         if not self.busy:
@@ -721,24 +912,25 @@ class CleanCutApp:
         """Leave the full bar visible for a moment, then start over so it does not look stuck."""
         self.root.after(1500, self.reset_progress)
 
-    def render(self, image, mask):
-        return apply_fill(image, mask, self.fill_mode.get(), self.fill_color, self.background)
+    def render(self, path, image, mask):
+        """The photo with the background of that photo applied."""
+        mode, color, bg_path = self.fills.get(path, DEFAULT_FILL)
+        return apply_fill(image, mask, mode, color, self.bg_images.get(bg_path) if bg_path else None)
 
     def save_selected(self):
-        """Save the ticked photos in the Results list that are cut out with the current settings."""
+        """Save the ticked photos in the Results list, each with the options it was cut out with."""
         if self.busy:
             return
-        ready, outdated = self.store.to_save(self.paths)
+        ready = self.store.to_save(self.paths)
         if not ready:
             messagebox.showinfo("CleanCut", "Nothing to save yet. Cut out some photos first, "
                                             "then leave the ones you want ticked in the Results list.")
             return
-        if self.fill_mode.get() == "image" and self.background is None:
-            messagebox.showinfo("CleanCut", "Choose a background image first.")
-            return
-        if outdated and not messagebox.askyesno(
-                "CleanCut", f"{len(outdated)} ticked photo(s) were cut out with older settings "
-                            f"and will be skipped.\n\nSave the other {len(ready)}?"):
+        missing = [p.name for p in ready if self.fills.get(p, DEFAULT_FILL)[0] == "image"
+                   and self.bg_images.get(self.fills[p][2]) is None]
+        if missing:
+            more = "…" if len(missing) > 3 else ""
+            messagebox.showinfo("CleanCut", f"Choose a background image for: {', '.join(missing[:3])}{more}")
             return
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -766,9 +958,9 @@ class CleanCutApp:
         self.status.set(f"Saving {index + 1}/{len(ready)}: {path.name}")
         image = read_image(path)
         try:
-            if image is None or not self.store.is_ready(path):
+            if image is None or path not in self.store.masks:
                 raise OSError("photo or result is no longer available")
-            save_png(self.render(image, self.store.masks[path]), self.output_dir, path)
+            save_png(self.render(path, image, self.store.masks[path]), self.output_dir, path)
             self.store.saved.add(path)
         except OSError:
             self.batch_failed += 1
@@ -778,9 +970,9 @@ class CleanCutApp:
 
     # ---------------------------------------------------------------- display
 
-    def composite(self, image, mask, square=12):
-        """The photo with the current fill applied; transparency is shown over a checkerboard."""
-        result = self.render(image, mask)
+    def composite(self, path, image, mask, square=12):
+        """The photo with its background applied; transparency is shown over a checkerboard."""
+        result = self.render(path, image, mask)
         if result.shape[2] == 4:
             a = result[..., 3:].astype(np.float32) / 255.0
             board = checkerboard(*result.shape[:2], size=square)
@@ -822,7 +1014,7 @@ class CleanCutApp:
         elif self.current in self.store.failed:
             self.show_message("This photo could not be processed.")
         elif self.current in self.store.masks:
-            self.draw(self.result_view, self.composite(self.image, self.store.masks[self.current]))
+            self.draw(self.result_view, self.composite(self.current, self.image, self.store.masks[self.current]))
         elif not self.history.is_set(self.current):
             self.show_message(BOX_PROMPT)
         else:

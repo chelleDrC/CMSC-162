@@ -1,14 +1,10 @@
 """
 Window-independent state for the CleanCut interface.
 
-Keeping this logic out of ui.py means it does not need tkinter, so it can be
-tested on its own.
-
     BoxHistory  - the object box of each image (not set, automatic or drawn), with undo.
     ResultStore - the processed masks, which images the user wants to keep,
                   and which results are out of date.
 """
-
 
 def fit_text(text, limit):
     """Shorten text to at most `limit` characters, ending with an ellipsis if it was cut."""
@@ -86,26 +82,23 @@ class ResultStore:
 
     masks  : path -> alpha mask
     keep   : path -> True when the user wants the image saved (all start ticked)
-    stale  : paths whose mask was made with older settings
     saved  : paths already written to the output folder
     failed : paths that could not be processed
     """
 
     def __init__(self):
         self.masks, self.keep = {}, {}
-        self.stale, self.saved, self.failed = set(), set(), set()
+        self.saved, self.failed = set(), set()
 
     def reset(self, paths):
         """Start over for a new folder; every image is ticked."""
         self.masks.clear()
-        self.stale.clear()
         self.saved.clear()
         self.failed.clear()
         self.keep = {path: True for path in paths}
 
     def put(self, path, mask):
         self.masks[path] = mask
-        self.stale.discard(path)
         self.saved.discard(path)
         self.failed.discard(path)
 
@@ -116,32 +109,49 @@ class ResultStore:
     def drop(self, path):
         """Forget the result of one image so that it is processed again."""
         self.masks.pop(path, None)
-        self.stale.discard(path)
         self.saved.discard(path)
         self.failed.discard(path)
 
-    def mark_all_stale(self):
-        """The settings changed: every existing result is out of date."""
-        self.stale = set(self.masks)
-        self.saved.clear()
-
     def is_ready(self, path):
-        return path in self.masks and path not in self.stale
+        return path in self.masks
 
     def state(self, path):
-        """One of: failed, pending, stale, saved, ready."""
+        """One of: failed, pending, saved, ready."""
         if path in self.failed:
             return "failed"
         if path not in self.masks:
             return "pending"
-        if path in self.stale:
-            return "stale"
         return "saved" if path in self.saved else "ready"
 
     def to_save(self, paths):
-        """
-        Return (ready, outdated): ticked results that can be saved now, and ticked
-        results made with older settings. Photos without a result are not in either list.
-        """
-        ticked = [p for p in paths if self.keep.get(p) and p in self.masks]
-        return [p for p in ticked if self.is_ready(p)], [p for p in ticked if not self.is_ready(p)]
+        """The ticked photos that have a result, in folder order."""
+        return [p for p in paths if self.keep.get(p) and p in self.masks]
+
+
+DEFAULT_OPTIONS = (5, 1.5, True)      # GrabCut passes, edge softness, remove cast shadows
+
+
+class OptionsStore:
+    """
+    The cut options of each photo: (GrabCut passes, edge softness, remove cast shadows).
+    A photo that was never changed uses DEFAULT_OPTIONS.
+    """
+
+    def __init__(self):
+        self._options = {}
+
+    def get(self, path):
+        return self._options.get(path, DEFAULT_OPTIONS)
+
+    def set(self, path, passes, softness, shadows):
+        self._options[path] = (int(passes), round(float(softness), 1), bool(shadows))
+
+    def clear(self):
+        self._options.clear()
+
+    def snapshot(self):
+        return dict(self._options)
+
+    def forget(self, path):
+        """Back to the defaults for this photo."""
+        self._options.pop(path, None)
